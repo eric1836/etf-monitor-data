@@ -1,0 +1,44 @@
+name: daily-update
+
+on:
+  schedule:
+    # 北京时间周一至周五 21:30（UTC 13:30）主更新
+    - cron: "30 13 * * 1-5"
+    # 北京时间周一至周五 07:30（UTC 前日 23:30）校正最新日初步份额值
+    - cron: "30 23 * * 0-4"
+  workflow_dispatch: {}   # 支持手动触发
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 写入 iFinD 密钥（来自 Secrets）
+        run: echo '{"auth_token":"${{ secrets.IFIND_TOKEN }}"}' > mcp_config.json
+
+      - name: 运行每日更新
+        run: python daily_update.py
+
+      - name: 提交并推送数据
+        run: |
+          git config user.name "data-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "无数据变更，跳过提交"
+          else
+            git commit -m "data update $(date -u +%F-%H%M)"
+            git push
+          fi
