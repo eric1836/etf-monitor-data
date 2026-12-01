@@ -154,6 +154,7 @@ def update_module1(etf, wins):
                     if code == c:
                         fetched[kind][(c, d)] = v
                 time.sleep(0.5)
+    total_fetched = sum(len(v) for v in fetched.values())
     added = 0
     for (c, d), v in fetched["shares"].items():
         if d not in calendar:
@@ -195,6 +196,7 @@ def update_module1(etf, wins):
         daily.append({"date": d, "flows": flows})
     etf["daily"] = daily
     etf["etfs"] = ETFS_META
+    etf["_fetched_rows"] = total_fetched
     etf["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     new_days = sum(1 for d in dates if d > old_max)
     print("模块一: 交易日 {} 天（{} ~ {}）  新增 {} 天".format(
@@ -215,12 +217,14 @@ def update_module2(margin, wins):
             merged[key].update(got)
             print("  {} {}~{} {}条".format(key, w1[:7], w2[:7], len(got)), flush=True)
             time.sleep(0.5)
+    rows2 = sum(len(v) for v in merged.values())
     for key, _, _, _, _ in EDB_QUERIES:
         margin[key] = merged[key]
     margin["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     new_max = max((max(s.keys()) for s in merged.values() if s), default="")
     new_days = 1 if new_max > old_max else 0
-    print("模块二: 新增 {} 天（max {}）".format(new_days, new_max), flush=True)
+    print("模块二: 新增 {} 天（max {}） 取数 {} 行".format(new_days, new_max, rows2), flush=True)
+    margin["_fetched_rows"] = rows2
     return new_days
 
 
@@ -245,7 +249,13 @@ def main():
     margin = json.load(open(margin_path, encoding="utf-8"))
     n1 = update_module1(etf, wins)
     n2 = update_module2(margin, wins)
+    total_rows = etf.get("_fetched_rows", 0) + margin.get("_fetched_rows", 0)
+    etf.pop("_fetched_rows", None)
+    margin.pop("_fetched_rows", None)
     if n1 == 0 and n2 == 0:
+        if total_rows == 0:
+            print("FETCH_FAILED: 取数全部失败（网络/密钥/接口异常），显式报错以便排查", flush=True)
+            sys.exit(1)
         print("NO_UPDATE: 无新增交易日（节假日），跳过提交", flush=True)
         return
     write_outputs(etf, margin)
