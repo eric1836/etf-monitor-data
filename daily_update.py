@@ -60,19 +60,23 @@ def ensure_token():
         sys.exit(1)
 
 
-def call_ifind(server, tool, query, retries=2):
+def call_ifind(server, tool, query, retries=4):
     js = ("const { call } = require('./call-node.js');"
           "call('%s','%s',{query:%s}).then(r=>console.log(JSON.stringify(r)))"
           ".catch(e=>console.error('ERR:'+e.message))"
           % (server, tool, json.dumps(query, ensure_ascii=False)))
+    backoff = [5, 15, 30, 60]
     for attempt in range(retries):
         p = subprocess.run(["node", "-e", js], capture_output=True, text=True,
                            encoding="utf-8", cwd=BASE, timeout=180)
         out = p.stdout + p.stderr
-        if "answer" in out:
+        ok = ("answer" in out and "抱歉" not in out and "未返回有效结果" not in out
+              and "initialize" not in out)
+        if ok:
             return out
-        print("  retry {} ({}): {}".format(attempt + 1, tool, out[-120:]), flush=True)
-        time.sleep(5)
+        print("  retry {} ({}): {}".format(attempt + 1, tool, out[-100:]), flush=True)
+        if attempt < retries - 1:
+            time.sleep(backoff[attempt])
     return ""
 
 
