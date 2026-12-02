@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-daily_update.py — A股ETF监控数据每日云端更新（GitHub Actions 定时运行）
-更新内容：
-  模块一：19 只 ETF 每日场内流通份额 + 单位净值（近两个月窗口，重取可校正最新日初步值）
-  模块二：两融余额/占比、融资买入额/融券卖出额/两融交易额占A股成交额比重
-特性：节假日自动跳过（无新交易日不提交）、失败自动重试一次、指标表头与数值范围双重校验
-密钥：从环境变量 IFIND_TOKEN 写入 mcp_config.json（GitHub Secrets 注入）
+daily_update.py — A股ETF监控数据手动更新脚本（本地/云端均可运行）
+数据通道（以 iFinD 为准）：
+  模块一：iFinD fund 接口每日场内流通份额 + 单位净值
+  模块二：iFinD EDB 两融五项指标
+特性：节假日自动跳过、全失败显式报错、重试退避、跨缺口不误算份额变动
+用法：python daily_update.py   （密钥从环境变量 IFIND_TOKEN 或 mcp_config.json 读取）
 """
-import json, os, re, subprocess, sys, time, datetime as dt
+import json, os, re, subprocess, sys, time, datetime as dt, urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
@@ -38,7 +38,6 @@ ETFS_META = [
     {"code": "159977", "name": "创业板ETF天弘", "pool": "新增"},
 ]
 
-# EDB 指标：（键, 查询名, 表头关键词, 数值下限, 数值上限）
 EDB_QUERIES = [
     ("balance", "沪深两市融资融券余额", "余额", 500, 1e9),
     ("ratio", "融资融券业务两融余额占A股流通市值比重", "比重", 0, 100),
@@ -47,7 +46,14 @@ EDB_QUERIES = [
     ("turnover_ratio", "两融交易额占A股成交额比例", "比重", 0, 100),
 ]
 
-ROW_RE = re.compile(r"\|(\d{4}-\d{2}-\d{2})\|([0-9.]+)")
+# fund 接口行格式：|510300.SH|沪深300ETF华泰柏瑞|20261130|556.6369|（日期为8位或横杠格式）
+ROW_RE_FUND = re.compile(r"\|(\d{6})\.(?:SH|SZ|OF)\|[^|]*\|(\d{4}-\d{2}-\d{2}|\d{8})\|([0-9.]+)")
+# EDB 接口行格式：|2026-11-30|21940.9285|（日期为横杠格式）
+ROW_RE_EDB = re.compile(r"\|(\d{4}-\d{2}-\d{2})\|([0-9.]+)")
+
+
+def _norm_date(d):
+    return d if "-" in d else "{}-{}-{}".format(d[:4], d[4:6], d[6:])
 
 
 def ensure_token():
@@ -89,40 +95,48 @@ def answer_of(raw):
         return ""
 
 
-def parse_rows(txt, expect, lo, hi):
+def parse_rows_fund(txt, expect, lo, hi):
+    """fund 接口：|代码.SH|简称|日期|值| → {(code, iso_date): value}"""
     txt = (txt or "").replace("\\n", "\n")
     if expect not in txt[:300]:
         return {}
-    return {d: float(v) for d, v in ROW_RE.findall(txt) if lo <= float(v) <= hi}
+    out = {}
+    for m in ROW_RE_FUND.finditer(txt):
+        code, d, val = m.group(1), _norm_date(m.group(2)), float(m.group(3))
+        if lo <= val <= hi:
+            out[(code, d)] = val
+    return out
 
 
-def month_windows(n=2):
-    """最近 n 个自然月窗口，结束日=今天"""
-    today = dt.date.today()
-    wins = []
-    y, m = today.year, today.month
-    for _ in range(n):
-        first = dt.date(y, m, 1)
-        nxt = dt.date(y + (m == 12), (m % 12) + 1, 1)
-        wins.append((first.isoformat(), min((nxt - dt.timedelta(days=1)).isoformat(), today.isoformat())))
-        m -= 1
-        if m == 0:
-            y, m = y - 1, 12
-    return list(reversed(wins))
+def parse_rows_edb(txt, expect, lo, hi):
+    """EDB 接口：|日期|值| → {iso_date: value}"""
+    txt = (txt or "").replace("\\n", "\n")
+    if expect not in txt[:300]:
+        return {}
+    return {d: float(v) for d, v in ROW_RE_EDB.findall(txt) if lo <= float(v) <= hi}
+
+
+def http_get_json(url, retries=2, headers=None):
+    h = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        h.update(headers)
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=h)
+            return json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
+        except Exception as e:
+            print("  http retry {} {}: {}".format(attempt + 1, url[:60], e), flush=True)
+            time.sleep(5)
+    return None
 
 
 def fetch_lsjz_nav(code, d1, d2):
-    import urllib.request
     out, page = {}, 1
-    while page <= 20:
+    while page <= 10:
         url = ("https://api.fund.eastmoney.com/f10/lsjz?fundCode={}&pageIndex={}&pageSize=20"
                "&startDate={}&endDate={}").format(code, page, d1, d2)
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": "http://fundf10.eastmoney.com/jjjz_{}.html".format(code)})
-        try:
-            data = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
-        except Exception:
+        data = http_get_json(url, headers={"Referer": "http://fundf10.eastmoney.com/jjjz_{}.html".format(code)})
+        if not data:
             break
         lst = (data.get("Data") or {}).get("LSJZList") or []
         if not lst:
@@ -137,52 +151,60 @@ def fetch_lsjz_nav(code, d1, d2):
     return out
 
 
+def month_windows(n=2):
+    today = dt.date.today()
+    wins = []
+    y, m = today.year, today.month
+    for _ in range(n):
+        first = dt.date(y, m, 1)
+        nxt = dt.date(y + (m == 12), (m % 12) + 1, 1)
+        wins.append((first.isoformat(), min((nxt - dt.timedelta(days=1)).isoformat(), today.isoformat())))
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    return list(reversed(wins))
+
+
 def update_module1(etf, wins):
-    """ETF 份额+净值：合并近两月窗口到既有数据，重算 flows。返回新增交易日数。"""
-    calendar = set(fetch_lsjz_nav("510300", wins[0][0], wins[-1][1]).keys())
-    print("交易日历: {} 天（{} ~ {}）".format(len(calendar), wins[0][0], wins[-1][1]), flush=True)
+    """模块一：iFinD fund 份额+净值。返回(新增交易日数, 修改slot数, 取数行数)"""
+    span_start = (dt.date.today() - dt.timedelta(days=12)).isoformat()
+    span_end = dt.date.today().isoformat()
+    calendar = set(fetch_lsjz_nav("510300", span_start, span_end).keys())
+    print("交易日历: {} 天（{} ~ {}）".format(len(calendar), span_start, span_end), flush=True)
+
     merged = {}
     for drow in etf["daily"]:
         for c, f in drow["flows"].items():
             merged.setdefault(drow["date"], {})[c] = {"shares": f.get("shares"), "nav": f.get("nav")}
     old_max = max(merged.keys()) if merged else ""
-    fetched = {"shares": {}, "navs": {}}
+    changed = 0
+    fetched_rows = 0
+
     for w1, w2 in wins:
         for c in ETFS:
             for kind, tool, expect in (("shares", "get_fund_ownership", "场内流通份额"),
                                        ("navs", "get_fund_market_performance", "单位净值")):
-                txt = answer_of(call_ifind("fund", tool, "{}在{}到{}每个交易日的{}"
-                                           .format(c, w1, w2, expect)))
-                got = parse_rows(txt.replace("\\n", "\n"), expect, 0, 1e9)
+                txt = answer_of(call_ifind("fund", tool,
+                                           "{}在{}到{}每个交易日的{}".format(c, w1, w2, expect)))
+                got = parse_rows_fund(txt, expect, 0, 1e9)
+                fetched_rows += len(got)
                 for (code, d), v in got.items():
-                    if code == c:
-                        fetched[kind][(c, d)] = v
-                time.sleep(0.5)
-    total_fetched = sum(len(v) for v in fetched.values())
-    added = 0
-    for (c, d), v in fetched["shares"].items():
-        if d not in calendar:
-            continue  # 剔除自然日行
-        slot = merged.setdefault(d, {}).setdefault(c, {})
-        if v is not None:
-            if slot.get("shares") != v:
-                added = added + (1 if d > old_max else 0)
-            slot["shares"] = v
-    for (c, d), v in fetched["navs"].items():
-        if d in calendar and c in merged.get(d, {}):
-            merged[d][c]["nav"] = v
-    # 净值缺口兜底
-    for c in ETFS:
-        missing = [d for d in sorted(merged) if c in merged.get(d, {})
-                   and merged[d][c].get("shares") is not None and merged[d][c].get("nav") is None]
-        if missing:
-            full = fetch_lsjz_nav(c, min(missing), max(missing))
-            for d in missing:
-                if d in full:
-                    merged[d][c]["nav"] = full[d]
-            time.sleep(0.3)
+                    if code != c or d not in calendar:
+                        continue
+                    slot = merged.setdefault(d, {}).setdefault(c, {})
+                    old = slot.get(kind if kind == "navs" else "shares")
+                    key = "nav" if kind == "navs" else "shares"
+                    if slot.get(key) != v:
+                        changed += 1
+                    slot[key] = v
+                time.sleep(0.4)
+
+    print("模块一取数: {} 行".format(fetched_rows), flush=True)
+
+    # 重算 flows（跨缺口不算份额变动）
     dates = sorted(merged.keys())
-    daily, prev = [], {}
+    cal_idx = {d: i for i, d in enumerate(dates)}
+    daily, last_seen = [], {}
     for d in dates:
         flows = {}
         for c in ETFS:
@@ -192,36 +214,36 @@ def update_module1(etf, wins):
                 continue
             rec = {"shares": sh, "nav": nav}
             if sh is not None:
-                if c in prev:
-                    rec["shares_chg"] = round(sh - prev[c], 4)
+                pd = last_seen.get(c)
+                if pd is not None and cal_idx[d] - cal_idx[pd] == 1:
+                    rec["shares_chg"] = round(sh - merged[pd][c]["shares"], 4)
                     rec["net_amt"] = round(rec["shares_chg"] * nav, 2) if nav is not None else None
-                prev[c] = sh
+                last_seen[c] = d
             flows[c] = rec
         daily.append({"date": d, "flows": flows})
     etf["daily"] = daily
     etf["etfs"] = ETFS_META
-    etf["_fetched_rows"] = total_fetched
     etf["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     new_days = sum(1 for d in dates if d > old_max)
-    print("模块一: 交易日 {} 天（{} ~ {}）  新增 {} 天".format(
-        len(daily), dates[0], dates[-1], new_days), flush=True)
-    return new_days
+    print("模块一: 交易日 {} 天（{} ~ {}）  新增 {} 天  修改 {} slot".format(
+        len(daily), dates[0], dates[-1], new_days, changed), flush=True)
+    return new_days, changed, fetched_rows
 
 
 def update_module2(margin, wins):
-    """两融五项指标：合并近两月窗口。返回新增交易日数。"""
     merged = {k: dict(margin.get(k, {})) for k, _, _, _, _ in EDB_QUERIES}
     old_max = max((max(s.keys()) for s in merged.values() if s), default="")
+    rows2 = 0
     for w1, w2 in wins:
         d1, d2 = w1.replace("-", ""), w2.replace("-", "")
         for key, name, expect, lo, hi in EDB_QUERIES:
             txt = answer_of(call_ifind("edb", "get_edb_data",
                                        "{}（{}-{}）".format(name, d1, d2)))
-            got = parse_rows(txt, expect, lo, hi)
+            got = parse_rows_edb(txt, expect, lo, hi)
             merged[key].update(got)
+            rows2 += len(got)
             print("  {} {}~{} {}条".format(key, w1[:7], w2[:7], len(got)), flush=True)
             time.sleep(0.5)
-    rows2 = sum(len(v) for v in merged.values())
     for key, _, _, _, _ in EDB_QUERIES:
         margin[key] = merged[key]
     margin["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -233,6 +255,7 @@ def update_module2(margin, wins):
 
 
 def write_outputs(etf, margin):
+    margin.pop("_fetched_rows", None)
     with open(os.path.join(DATA_DIR, "etf_flow_data.json"), "w", encoding="utf-8") as f:
         json.dump(etf, f, ensure_ascii=False, indent=1)
     with open(os.path.join(DATA_DIR, "margin_data.json"), "w", encoding="utf-8") as f:
@@ -247,18 +270,15 @@ def write_outputs(etf, margin):
 def main():
     ensure_token()
     wins = month_windows(2)
-    etf_path = os.path.join(DATA_DIR, "etf_flow_data.json")
-    margin_path = os.path.join(DATA_DIR, "margin_data.json")
-    etf = json.load(open(etf_path, encoding="utf-8"))
-    margin = json.load(open(margin_path, encoding="utf-8"))
-    n1 = update_module1(etf, wins)
+    etf = json.load(open(os.path.join(DATA_DIR, "etf_flow_data.json"), encoding="utf-8"))
+    margin = json.load(open(os.path.join(DATA_DIR, "margin_data.json"), encoding="utf-8"))
+    n1, changed, rows1 = update_module1(etf, wins)
     n2 = update_module2(margin, wins)
-    total_rows = etf.get("_fetched_rows", 0) + margin.get("_fetched_rows", 0)
-    etf.pop("_fetched_rows", None)
+    total_rows = rows1 + margin.get("_fetched_rows", 0)
     margin.pop("_fetched_rows", None)
-    if n1 == 0 and n2 == 0:
+    if n1 == 0 and n2 == 0 and changed == 0:
         if total_rows == 0:
-            print("FETCH_FAILED: 取数全部失败（网络/密钥/接口异常），显式报错以便排查", flush=True)
+            print("FETCH_FAILED: 取数全部失败（网络/密钥/接口异常）", flush=True)
             sys.exit(1)
         print("NO_UPDATE: 无新增交易日（节假日），跳过提交", flush=True)
         return
