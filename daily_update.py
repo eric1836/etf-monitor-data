@@ -267,6 +267,89 @@ def write_outputs(etf, margin):
     print("数据文件已写出", flush=True)
 
 
+M3_WINDOW = 500  # 模块三统计窗口（交易日）
+
+
+def fetch_cyb_index_close():
+    """创业板指(399006) 日线收盘价：{iso_date: close}"""
+    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=0.399006"
+           "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f53&klt=101&fqt=0&beg=20240101&end=20500101")
+    data = http_get_json(url)
+    out = {}
+    for row in (data.get("data") or {}).get("klines", []):
+        parts = row.split(",")
+        if len(parts) >= 2:
+            out[parts[0]] = float(parts[1])
+    return out
+
+
+def fetch_512890_nav_hist():
+    """512890 全历史单位净值：{iso_date: nav}（单请求全量）"""
+    url = "https://fund.eastmoney.com/pingzhongdata/512890.js"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                               "Referer": "https://fund.eastmoney.com/512890.html"})
+    text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
+    m = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", text)
+    out = {}
+    for it in json.loads(m.group(1)):
+        d = dt.datetime.fromtimestamp(it["x"] / 1000,
+                                      tz=dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+        if it.get("y"):
+            out[d] = float(it["y"])
+    return out
+
+
+def update_module3():
+    """模块三：比价 = 创业板指收盘 ÷ 512890 单位净值，500 日窗口统计。返回新增天数"""
+    m3_path = os.path.join(DATA_DIR, "module3_data.json")
+    try:
+        m3 = json.load(open(m3_path, encoding="utf-8"))
+    except Exception:
+        m3 = {}
+    hist = dict(m3.get("ratio_hist", []))
+    idx = fetch_cyb_index_close()
+    navs = fetch_512890_nav_hist()
+    added = 0
+    for d, close in idx.items():
+        if d in navs and d not in hist:
+            hist[d] = round(close / navs[d], 2)
+            added += 1
+    hist = dict(sorted(hist.items()))
+    dates = sorted(hist.keys())
+    win = [hist[d] for d in dates[-M3_WINDOW:]]
+    n = len(win)
+    mean = sum(win) / n
+    std = (sum((v - mean) ** 2 for v in win) / n) ** 0.5
+    cur = win[-1]
+    pct = round(sum(1 for v in win if v <= cur) / n * 100, 1)
+    z = round((cur - mean) / std, 2)
+    monthly = {}
+    for d, v in hist.items():
+        monthly[d[:7]] = (d, v)
+    monthly_list = [[int(k[:4]), int(k[5:7]), monthly[k][1]] for k in sorted(monthly)]
+    daily = [[d[5:], hist[d]] for d in dates[-120:]]
+    out = {
+        "ratio_hist": [[d, hist[d]] for d in dates],
+        "monthly": monthly_list,
+        "daily": daily,
+        "mean": round(mean, 1), "s1": round(mean - std, 1), "s2": round(mean + std, 1),
+        "cur": cur, "percentile": pct, "z": z,
+        "changes": {
+            "d120": round((cur / hist[dates[-121]] - 1) * 100, 1) if len(dates) > 120 else None,
+            "d60": round((cur / hist[dates[-61]] - 1) * 100, 1) if len(dates) > 60 else None,
+            "d240": round((cur / hist[dates[-241]] - 1) * 100, 1) if len(dates) > 240 else None,
+        },
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(m3_path, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False)
+    with open(os.path.join(DATA_DIR, "module3_data.js"), "w", encoding="utf-8") as f:
+        f.write("window.M3_DATA = " + json.dumps(out, ensure_ascii=False) + ";")
+    print("模块三: 比价历史 {} 天  新增 {} 天  当前 {}（分位 {}%，z={}）".format(
+        len(dates), added, cur, pct, z), flush=True)
+    return added
+
+
 def main():
     ensure_token()
     wins = month_windows(2)
@@ -274,9 +357,10 @@ def main():
     margin = json.load(open(os.path.join(DATA_DIR, "margin_data.json"), encoding="utf-8"))
     n1, changed, rows1 = update_module1(etf, wins)
     n2 = update_module2(margin, wins)
+    m3n = update_module3()
     total_rows = rows1 + margin.get("_fetched_rows", 0)
     margin.pop("_fetched_rows", None)
-    if n1 == 0 and n2 == 0 and changed == 0:
+    if n1 == 0 and n2 == 0 and changed == 0 and m3n == 0:
         if total_rows == 0:
             print("FETCH_FAILED: 取数全部失败（网络/密钥/接口异常）", flush=True)
             sys.exit(1)
