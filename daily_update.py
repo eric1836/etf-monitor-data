@@ -254,17 +254,20 @@ def update_module2(margin, wins):
     return new_days
 
 
-def write_outputs(etf, margin):
-    margin.pop("_fetched_rows", None)
+def write_etf_outputs(etf):
     with open(os.path.join(DATA_DIR, "etf_flow_data.json"), "w", encoding="utf-8") as f:
         json.dump(etf, f, ensure_ascii=False, indent=1)
-    with open(os.path.join(DATA_DIR, "margin_data.json"), "w", encoding="utf-8") as f:
-        json.dump(margin, f, ensure_ascii=False, indent=1)
     with open(os.path.join(DATA_DIR, "etf_flow_data.js"), "w", encoding="utf-8") as f:
         f.write("window.REAL_DATA = " + json.dumps(etf, ensure_ascii=False) + ";")
+    print("模块一数据文件已写出", flush=True)
+
+
+def write_margin_outputs(margin):
+    margin.pop("_fetched_rows", None)
+    with open(os.path.join(DATA_DIR, "margin_data.json"), "w", encoding="utf-8") as f:
+        json.dump(margin, f, ensure_ascii=False, indent=1)
     with open(os.path.join(DATA_DIR, "margin_data.js"), "w", encoding="utf-8") as f:
         f.write("window.MARGIN_DATA = " + json.dumps(margin, ensure_ascii=False) + ";")
-    print("数据文件已写出", flush=True)
 
 
 M3_WINDOW = 500  # 模块三统计窗口（交易日）
@@ -352,21 +355,25 @@ def update_module3():
 
 def main():
     ensure_token()
+    run_all = "--all" in sys.argv  # 默认仅更新模块一；--all 时连同模块二/三
     wins = month_windows(2)
     etf = json.load(open(os.path.join(DATA_DIR, "etf_flow_data.json"), encoding="utf-8"))
-    margin = json.load(open(os.path.join(DATA_DIR, "margin_data.json"), encoding="utf-8"))
     n1, changed, rows1 = update_module1(etf, wins)
-    n2 = update_module2(margin, wins)
-    m3n = update_module3()
-    total_rows = rows1 + margin.get("_fetched_rows", 0)
-    margin.pop("_fetched_rows", None)
-    if n1 == 0 and n2 == 0 and changed == 0 and m3n == 0:
+    n2, m3n, rows2 = 0, 0, 0
+    if run_all:
+        margin = json.load(open(os.path.join(DATA_DIR, "margin_data.json"), encoding="utf-8"))
+        n2 = update_module2(margin, wins)
+        rows2 = margin.get("_fetched_rows", 0)
+        m3n = update_module3()
+        write_margin_outputs(margin)
+    total_rows = rows1 + rows2
+    if n1 == 0 and changed == 0 and n2 == 0 and m3n == 0:
         if total_rows == 0:
             print("FETCH_FAILED: 取数全部失败（网络/密钥/接口异常）", flush=True)
             sys.exit(1)
         print("NO_UPDATE: 无新增交易日（节假日），跳过提交", flush=True)
         return
-    write_outputs(etf, margin)
+    write_etf_outputs(etf)
 
 
 if __name__ == "__main__":
