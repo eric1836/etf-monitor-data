@@ -355,16 +355,18 @@ def update_module3():
 
 def main():
     ensure_token()
-    run_all = "--all" in sys.argv  # 默认仅更新模块一；--all 时连同模块二/三
+    run_all = "--all" in sys.argv  # 默认仅更新模块一；--all=全部；--m3=模块一+三
+    run_m3 = "--m3" in sys.argv or run_all
     wins = month_windows(2)
     etf = json.load(open(os.path.join(DATA_DIR, "etf_flow_data.json"), encoding="utf-8"))
     n1, changed, rows1 = update_module1(etf, wins)
     n2, m3n, rows2 = 0, 0, 0
+    if run_m3:
+        m3n = update_module3()
     if run_all:
         margin = json.load(open(os.path.join(DATA_DIR, "margin_data.json"), encoding="utf-8"))
         n2 = update_module2(margin, wins)
         rows2 = margin.get("_fetched_rows", 0)
-        m3n = update_module3()
         write_margin_outputs(margin)
     total_rows = rows1 + rows2
     if n1 == 0 and changed == 0 and n2 == 0 and m3n == 0:
