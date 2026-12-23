@@ -231,27 +231,65 @@ def update_module1(etf, wins):
 
 
 def update_module2(margin, wins):
-    merged = {k: dict(margin.get(k, {})) for k, _, _, _, _ in EDB_QUERIES}
-    old_max = max((max(s.keys()) for s in merged.values() if s), default="")
-    rows2 = 0
-    for w1, w2 in wins:
-        d1, d2 = w1.replace("-", ""), w2.replace("-", "")
-        for key, name, expect, lo, hi in EDB_QUERIES:
-            txt = answer_of(call_ifind("edb", "get_edb_data",
-                                       "{}（{}-{}）".format(name, d1, d2)))
-            got = parse_rows_edb(txt, expect, lo, hi)
-            merged[key].update(got)
-            rows2 += len(got)
-            print("  {} {}~{} {}条".format(key, w1[:7], w2[:7], len(got)), flush=True)
-            time.sleep(0.5)
-    for key, _, _, _, _ in EDB_QUERIES:
-        margin[key] = merged[key]
+    """东财数据中心单一数据源重建（沪深北两融汇总，股票口径），不依赖 iFinD"""
+    old_max = max((max(s.keys()) for s in
+                   (margin.get(k, {}) for k in ("balance", "ratio", "margin_buy", "margin_sell"))
+                   if s), default="")
+    rows = fetch_margin_rows_em()
+    turnover = fetch_market_turnover_em()
+    data = {k: {} for k in ("balance", "ratio", "margin_buy", "margin_sell", "turnover_ratio")}
+    for d in sorted(rows):
+        r = rows[d]
+        bal = r["RZRQYE"] / 1e8
+        data["balance"][d] = round(bal, 4)
+        data["ratio"][d] = round(bal * 1e8 / r["LTSZ"] * 100, 4)
+        data["margin_buy"][d] = round(r["RZMRE"] / 1e8, 4)
+        data["margin_sell"][d] = round(r["RQMCL"] / 1e8, 4)
+        amt = turnover.get(d)
+        if amt:
+            data["turnover_ratio"][d] = round((r["RZMRE"] + r["RQMCL"]) / amt * 100, 4)
+    rows2 = sum(len(v) for v in data.values())
+    for k in data:
+        margin[k] = data[k]
     margin["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    new_max = max((max(s.keys()) for s in merged.values() if s), default="")
+    margin["caliber"] = "东方财富数据中心（沪深北两融汇总，股票口径；占比=两融余额/流通市值，交易占比=(买入+卖出)/两市成交额）"
+    new_max = max(margin["balance"].keys()) if margin["balance"] else ""
     new_days = 1 if new_max > old_max else 0
-    print("模块二: 新增 {} 天（max {}） 取数 {} 行".format(new_days, new_max, rows2), flush=True)
+    print("模块二(东财): {} 天（max {}） 取数 {} 行".format(len(rows), new_max, rows2), flush=True)
     margin["_fetched_rows"] = rows2
     return new_days
+
+
+def fetch_margin_rows_em():
+    out, page = {}, 1
+    while True:
+        url = ("https://datacenter-web.eastmoney.com/api/data/v1/get"
+               "?reportName=RPTA_RZRQ_LSHJ&columns=ALL&sortColumns=dim_date&sortTypes=-1"
+               "&pageSize=200&pageNumber={}".format(page))
+        rows = (http_get_json(url).get("result") or {}).get("data") or []
+        if not rows:
+            break
+        for r in rows:
+            d = r["DIM_DATE"][:10]
+            if d >= "2026-01-01":
+                out[d] = r
+        if rows[-1]["DIM_DATE"][:10] < "2026-01-01" or page > 10:
+            break
+        page += 1
+    return out
+
+
+def fetch_market_turnover_em():
+    out = {}
+    for secid in ("1.000001", "0.399106"):
+        url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={}"
+               "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f57&klt=101&fqt=0&beg=20251201&end=20500101"
+               "&lmt=300").format(secid)
+        for row in (http_get_json(url).get("data") or {}).get("klines", []):
+            parts = row.split(",")
+            out[parts[0]] = out.get(parts[0], 0) + float(parts[1])
+        time.sleep(0.3)
+    return out
 
 
 def write_etf_outputs(etf):
@@ -287,23 +325,35 @@ def fetch_cyb_index_close():
 
 
 def fetch_512890_nav_hist():
-    """512890 全历史单位净值：{iso_date: nav}（单请求全量）"""
+    """512890 全历史复权净值（分红再投资还原）：{iso_date: adj_nav}（单请求全量）
+    由天天基金日增长率链式还原；除息/拆分日增长率已还原，历史断点自动消除"""
     url = "https://fund.eastmoney.com/pingzhongdata/512890.js"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
                                                "Referer": "https://fund.eastmoney.com/512890.html"})
     text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="replace")
     m = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", text)
-    out = {}
-    for it in json.loads(m.group(1)):
+    items = sorted(json.loads(m.group(1)), key=lambda x: x["x"])
+    out, adj, prev_y = {}, None, None
+    for it in items:
         d = dt.datetime.fromtimestamp(it["x"] / 1000,
                                       tz=dt.timezone(dt.timedelta(hours=8))).date().isoformat()
-        if it.get("y"):
-            out[d] = float(it["y"])
+        y = it.get("y")
+        if not y:
+            continue
+        er = it.get("equityReturn")
+        if adj is None:
+            adj = float(y)
+        elif er is not None and er != "":
+            adj *= (1 + float(er) / 100.0)
+        elif prev_y:
+            adj *= float(y) / prev_y
+        out[d] = round(adj, 6)
+        prev_y = float(y)
     return out
 
 
 def update_module3():
-    """模块三：比价 = 创业板指收盘 ÷ 512890 单位净值，500 日窗口统计。返回新增天数"""
+    """模块三：比价 = 创业板指收盘 ÷ 512890 复权净值，500 日窗口统计。返回新增天数"""
     m3_path = os.path.join(DATA_DIR, "module3_data.json")
     try:
         m3 = json.load(open(m3_path, encoding="utf-8"))
