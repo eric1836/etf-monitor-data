@@ -282,7 +282,7 @@ def fetch_margin_rows_em():
 def fetch_market_turnover_em():
     out = {}
     for secid in ("1.000001", "0.399106"):
-        url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={}"
+        url = ("https://23.push2his.eastmoney.com/api/qt/stock/kline/get?secid={}"
                "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f57&klt=101&fqt=0&beg=20251201&end=20500101"
                "&lmt=300").format(secid)
         for row in (http_get_json(url).get("data") or {}).get("klines", []):
@@ -311,11 +311,20 @@ def write_margin_outputs(margin):
 M3_WINDOW = 500  # 模块三统计窗口（交易日）
 
 
+def http_get_json_curl(url):
+    """push2his 等 TLS 指纹敏感接口：经 curl 子进程获取"""
+    p = subprocess.run(["curl", "-s", "-m", "30", "-H", "User-Agent: Mozilla/5.0",
+                        "-H", "Referer: https://quote.eastmoney.com/", url],
+                       capture_output=True, text=True, timeout=60)
+    return json.loads(p.stdout)
+
+
 def fetch_cyb_index_close():
     """创业板指(399006) 日线收盘价：{iso_date: close}"""
-    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=0.399006"
+    url = ("https://23.push2his.eastmoney.com/api/qt/stock/kline/get?secid=0.399006"
            "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f53&klt=101&fqt=0&beg=20240101&end=20500101")
     data = http_get_json(url)
+    data = http_get_json_curl(url)
     out = {}
     for row in (data.get("data") or {}).get("klines", []):
         parts = row.split(",")
@@ -350,6 +359,27 @@ def fetch_512890_nav_hist():
         out[d] = round(adj, 6)
         prev_y = float(y)
     return out
+
+
+def fetch_danjuan_valuation():
+    """蛋卷基金指数估值（官方日频，滞后一交易日）"""
+    d = http_get_json("https://danjuanfunds.com/djapi/index_eva/dj",
+                      headers={"Referer": "https://danjuanfunds.com/"})
+    if not d:
+        return None
+    want = {"SZ399006": "cyb", "CSIH30269": "hlv"}
+    out = {}
+    for it in (d.get("data") or {}).get("items") or []:
+        key = want.get(it.get("index_code"))
+        if not key:
+            continue
+        ts = dt.datetime.fromtimestamp(it["ts"] / 1000,
+                                       tz=dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+        out[key] = {"pe": it.get("pe"), "pe_pct": it.get("pe_percentile"),
+                    "pb": it.get("pb"), "pb_pct": it.get("pb_percentile"),
+                    "dv": it.get("yeild"), "roe": it.get("roe")}
+        out["as_of"] = ts
+    return out if "cyb" in out and "hlv" in out else None
 
 
 def update_module3():
@@ -392,6 +422,7 @@ def update_module3():
             "d60": round((cur / hist[dates[-61]] - 1) * 100, 1) if len(dates) > 60 else None,
             "d240": round((cur / hist[dates[-241]] - 1) * 100, 1) if len(dates) > 240 else None,
         },
+        "valuation": fetch_danjuan_valuation() or m3.get("valuation"),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     with open(m3_path, "w", encoding="utf-8") as f:
